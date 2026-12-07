@@ -1,6 +1,7 @@
 // Measures a source so the taste canvas is built from numbers, not guesses. Node 18+, and Chrome, Chromium, Edge or Brave.
 //
 //   node measure.mjs site  <url> <dir>                 screenshots, hover states and a style digest
+//   node measure.mjs motion <url> <dir>                what moves: entrance, scroll, loops, hovers, presses, page changes
 //   node measure.mjs image <file> <dir>                palette with shares, and grid.png to read sizes off
 //   node measure.mjs grid  <file> <out.png>            the image with a labelled pixel grid
 //   node measure.mjs crop  <file> x,y,w,h <out.png> [--zoom 4]   a region enlarged, grid in source pixels
@@ -89,7 +90,14 @@ async function withPage(fn) {
     session = (await raw('Target.attachToTarget', { targetId, flatten: true })).sessionId
     await send('Page.enable')
     await send('Runtime.enable')
-    return await fn(send, events, errors)
+    // a second, blank page for image work, so nothing is ever decoded inside the page being measured
+    const open = async () => {
+      const t = await raw('Target.createTarget', { url: 'about:blank', background: true })
+      const s = (await raw('Target.attachToTarget', { targetId: t.targetId, flatten: true })).sessionId
+      await raw('Target.activateTarget', { targetId }) // the measured page stays the one on screen
+      return (method, params = {}) => raw(method, params, s)
+    }
+    return await fn(send, events, errors, open)
   } finally {
     browser.kill()
     await new Promise((r) => setTimeout(r, 300))
@@ -400,6 +408,221 @@ async function site(url, out) {
   })
 }
 
+// Interactive things on the whole page, in document order: at most two of a kind, so a list of rows counts once
+const TARGETS = `(() => {
+  const out = [], kinds = new Map()
+  const name = (el) => (el.getAttribute('aria-label') || el.innerText || el.title || el.getAttribute('href') || '').trim().replace(/\\s+/g, ' ').slice(0, 40)
+  for (const el of document.querySelectorAll('a[href], button, summary, [role=button], [role=tab], [role=switch], [role=menuitem]')) {
+    const r = el.getBoundingClientRect(), cs = getComputedStyle(el)
+    if (r.width < 8 || r.height < 8 || cs.visibility === 'hidden' || cs.display === 'none' || +cs.opacity === 0) continue
+    const label = name(el)
+    if (!label) continue
+    const kind = el.tagName + '.' + String(el.className?.baseVal ?? el.className ?? '').slice(0, 48)
+    const n = kinds.get(kind) ?? 0
+    if (n >= 2) continue
+    kinds.set(kind, n + 1)
+    let href = '', same = false
+    if (el.tagName === 'A') { try { const u = new URL(el.href); href = u.pathname + u.search; same = u.origin === location.origin && u.pathname !== location.pathname } catch {} }
+    const moves = !cs.transitionDuration.split(',').every((d) => parseFloat(d) === 0)
+    out.push({ key: el.tagName + '|' + label + '|' + href, label, x: r.x + scrollX, y: r.y + scrollY, w: r.width, h: r.height, same, href,
+      press: el.tagName !== 'A' && !el.closest('form') && !el.disabled,
+      transition: moves ? cs.transitionProperty.slice(0, 60) + ' ' + cs.transitionDuration.split(',')[0] + ' ' + cs.transitionTimingFunction.split(/,(?![^(]*\\))/)[0] : '' })
+    if (out.length >= 28) break
+  }
+  return out
+})()`
+
+// Runs in a blank page: finds what changed between frames and lays that region out as one strip.
+// base is the frame the others are compared with; mask is frames taken at rest, whose own differences
+// (a looping animation, a video) are left out so a hover is not blamed for them; near is the only area to look in.
+const STRIP = `async ({ frames, base, mask, near }) => {
+  const load = async (d) => createImageBitmap(await (await fetch('data:image/png;base64,' + d)).blob())
+  const bmps = await Promise.all(frames.map((f) => load(f.data)))
+  const W = bmps[0].width, H = bmps[0].height, cw = Math.ceil(W / 8), ch = Math.ceil(H / 8)
+  const px = (b) => { const c = new OffscreenCanvas(W, H), x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(b, 0, 0); return x.getImageData(0, 0, W, H).data }
+  const cells = (a, b) => { const out = new Uint8Array(cw * ch); for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = (y * W + x) * 4; if (Math.abs(a[i] - b[i]) > 14 || Math.abs(a[i + 1] - b[i + 1]) > 14 || Math.abs(a[i + 2] - b[i + 2]) > 14) out[(y >> 3) * cw + (x >> 3)] = 1 } return out }
+  const data = bmps.map(px)
+  const still = new Uint8Array(cw * ch)
+  const quiet = (x, y) => { for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) { const yy = y + dy, xx = x + dx; if (yy >= 0 && yy < ch && xx >= 0 && xx < cw) still[yy * cw + xx] = 1 } }
+  if (mask) { const m = await Promise.all(mask.map(async (d) => px(await load(d)))); for (let k = 1; k < m.length; k++) { const d = cells(m[k - 1], m[k]); for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) if (d[y * cw + x]) quiet(x, y) } }
+  if (near) for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) if (x * 8 < near[0] || x * 8 > near[0] + near[2] || y * 8 < near[1] || y * 8 > near[1] + near[3]) still[y * cw + x] = 1
+  let x0 = cw, y0 = ch, x1 = -1, y1 = -1, changed = 0
+  const count = (a, b, grow) => { const d = cells(a, b); let n = 0; for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) if (d[y * cw + x] && !still[y * cw + x]) { n++; if (grow) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y) } } return n }
+  for (let k = 0; k < frames.length; k++) if (k !== base) changed = Math.max(changed, count(data[base], data[k], true))
+  if (changed < 2) return { changed: 0 }
+  // keep the base, then only frames that differ from the one kept before them
+  const kept = [base]
+  const order = frames.map((_, k) => k).filter((k) => k !== base)
+  let prev = base === 0 ? base : order[0]
+  if (base !== 0) { kept.length = 0; kept.push(order[0]) }
+  for (const k of order) { if (k === prev) continue; if (count(data[prev], data[k], false) > 0) { kept.push(k); prev = k } }
+  if (base !== 0 && !kept.includes(base)) kept.push(base)
+  while (kept.length > 9) kept.splice(1 + Math.floor((kept.length - 2) / 2), 1)
+  const pad = 24, bx = Math.max(0, x0 * 8 - pad), by = Math.max(0, y0 * 8 - pad), bw = Math.min(W, (x1 + 1) * 8 + pad) - bx, bh = Math.min(H, (y1 + 1) * 8 + pad) - by
+  // small regions doubled so type is readable, large ones shrunk so a whole strip stays within about 2000 px a side
+  const top = 22, gap = 8
+  let s = bw < 240 ? 2 : bw > 640 ? 640 / bw : 1, fw, fh, cols, rows
+  const fit = () => { fw = Math.round(bw * s); fh = Math.round(bh * s); cols = Math.max(1, Math.min(kept.length, Math.floor(2000 / (fw + gap)))); rows = Math.ceil(kept.length / cols) }
+  fit()
+  if (rows * (fh + top + gap) > 1900) { s *= Math.max(0.3, 1900 / (rows * (fh + top + gap))); fit() }
+  const c = new OffscreenCanvas(cols * (fw + gap) + gap, rows * (fh + top + gap) + gap), g = c.getContext('2d')
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.font = '12px ui-monospace, Menlo, monospace'; g.textBaseline = 'middle'; g.imageSmoothingEnabled = s < 1
+  const label = (k) => k === base ? (base === 0 ? 'rest' : 'settled, ' + frames[k].at + ' ms') : (base === 0 ? '+' : '') + frames[k].at + ' ms'
+  kept.forEach((k, i) => { const x = gap + (i % cols) * (fw + gap), y = gap + Math.floor(i / cols) * (fh + top + gap); g.fillStyle = '#c0124f'; g.fillText(label(k), x, y + top / 2); g.drawImage(bmps[k], bx, by, bw, bh, x, y + top, fw, fh); g.strokeStyle = '#e5e5e5'; g.strokeRect(x - .5, y + top - .5, fw + 1, fh + 1) })
+  const blob = await c.convertToBlob({ type: 'image/png' })
+  const url = await new Promise((r) => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(blob) })
+  return { changed, box: [bx, by, bw, bh], times: kept.map(label), url }
+}`
+
+// Timings that live in script, not CSS: scripted animations, view transitions, springs
+const SCRIPTED = `(async () => {
+  const srcs = [...document.scripts].map((s) => s.src).filter((s) => { try { return s && new URL(s).origin === location.origin } catch { return false } }).slice(0, 60)
+  const texts = (await Promise.all(srcs.map((s) => fetch(s).then((r) => r.text()).catch(() => '')))).concat([...document.scripts].filter((s) => !s.src).map((s) => s.textContent))
+  const all = texts.join('\\n')
+  const grab = (re, n) => [...new Set((all.match(re) ?? []).map((m) => m.replace(/\\s+/g, ' ').trim().slice(0, 300)))].slice(0, n)
+  const rules = []
+  for (const sheet of document.styleSheets) { try { for (const r of sheet.cssRules) if (/view-transition/.test(r.cssText)) rules.push(r.cssText.replace(/\\s+/g, ' ').slice(0, 260)) } catch {} }
+  return {
+    animate: grab(/.{0,80}\\.animate\\(\\s*[{\\[].{0,240}/g, 8),
+    viewTransition: grab(/.{0,160}startViewTransition.{0,200}/g, 4),
+    springs: grab(/.{0,50}(?:stiffness|damping|bounce)\\s*:\\s*[\\d.]+.{0,90}/g, 8),
+    timed: grab(/.{0,50}duration\\s*:\\s*[\\d.]+\\s*,\\s*(?:ease|easing|delay)\\s*:.{0,90}/g, 8),
+    curves: grab(/cubic-bezier\\([\\d.,\\s-]{5,40}\\)/g, 16),
+    viewTransitionCss: [...new Set(rules)].slice(0, 16),
+  }
+})()`
+
+// What moves on a page: the entrance, reveals on scroll, loops, and every hover, press and page change it
+// can reach, each saved as one strip of the frames that differ. Timings in CSS are printed beside them.
+async function motion(url, out) {
+  mkdirSync(out, { recursive: true })
+  await withPage(async (send, events, errors, open) => {
+    const lab = await open()
+    await viewport(send, 1440, 900)
+    const made = [], quiet = []
+    let n = 0
+    const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28) || 'x'
+    // a page that is still swapping in refuses a screenshot: wait for it rather than fail
+    const snap = async () => {
+      for (let tries = 0; ; tries++) {
+        try {
+          return (await send('Page.captureScreenshot', { format: 'png', optimizeForSpeed: true })).data
+        } catch (e) {
+          if (tries > 60) throw e
+          await sleep(50)
+        }
+      }
+    }
+    const take = async (ms) => {
+      const fs = [], t0 = Date.now()
+      for (;;) {
+        const at = Date.now() - t0
+        fs.push({ at, data: await snap() })
+        if (at >= ms) return fs
+        await sleep(fs.length < 4 ? 0 : fs.length < 8 ? 110 : 320)
+      }
+    }
+    const strip = async (kind, label, note, frames, opt) => {
+      const r = await evaluate(lab, `(${STRIP})(${JSON.stringify({ frames, ...opt })})`)
+      if (!r.changed) return quiet.push(`${kind} "${label}"`)
+      const file = join(out, `${String(++n).padStart(2, '0')}-${kind}-${slug(label)}.png`)
+      saveData(file, r.url)
+      made.push(`${file}\n  ${kind} "${label}"${note ? ' · ' + note : ''} · ${r.box[2]}×${r.box[3]} px changed at ${r.box[0]},${r.box[1]} · frames: ${r.times.join(', ')}`)
+    }
+    const mouse = (type, x, y, extra = {}) => send('Input.dispatchMouseEvent', { type, x, y, ...extra })
+    const click = async (x, y) => {
+      await mouse('mousePressed', x, y, { button: 'left', clickCount: 1 })
+      await mouse('mouseReleased', x, y, { button: 'left', clickCount: 1 })
+    }
+    const jump = (top) => evaluate(send, `scrollTo({ top: ${Math.round(top)}, behavior: 'instant' })`)
+    const fresh = async () => {
+      await evaluate(send, 'try { localStorage.clear(); sessionStorage.clear() } catch {}')
+      await go(send, events, url)
+      await sleep(2000)
+      if (await evaluate(send, CONSENT)) await sleep(800)
+      await evaluate(send, SETTLE)
+    }
+
+    // 1. The entrance, from the moment the page starts to load
+    const loaded = events('Page.loadEventFired')
+    await send('Page.navigate', { url })
+    const entrance = await take(2800)
+    await timeout(loaded, 30_000)
+    await strip('load', 'page entrance', 'compared with the settled page', entrance, { base: entrance.length - 1 })
+    if (await evaluate(send, CONSENT)) await sleep(800)
+
+    // 2. Reveals as each screen first scrolls into view
+    const height = await evaluate(send, 'document.documentElement.scrollHeight')
+    for (let i = 1; i <= Math.min(3, Math.floor((height - 1) / 900)); i++) {
+      await jump(i * 900)
+      const fs = await take(1500)
+      await strip('scroll', `screen ${i + 1} arriving`, 'compared with the settled screen', fs, { base: fs.length - 1 })
+    }
+    await evaluate(send, SETTLE)
+
+    // 3. Things that move on their own: loops, canvases, video
+    for (let i = 0; i < Math.min(6, Math.ceil(height / 900)); i++) {
+      await jump(i * 900)
+      await mouse('mouseMoved', 2, 2)
+      await sleep(900)
+      await strip('loop', `screen ${i + 1} at rest`, 'nothing touched it', await take(1600), { base: 0 })
+    }
+
+    // 4. Every hover; a press on buttons; a page change on a few of the site's own links
+    await jump(0)
+    let targets = await evaluate(send, TARGETS)
+    let presses = 0
+    const opened = new Set()
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i]
+      await jump(Math.max(0, t.y + t.h / 2 - 450))
+      await mouse('mouseMoved', 2, 2)
+      await sleep(900)
+      const x = t.x + t.w / 2, y = t.y + t.h / 2 - (await evaluate(send, 'scrollY'))
+      if (y < 4 || y > 896 || x < 4 || x > 1436) continue
+      const still = [await snap()]
+      for (let k = 0; k < 2; k++) {
+        await sleep(300)
+        still.push(await snap())
+      }
+      const near = [x - t.w / 2 - 420, y - t.h / 2 - 420, t.w + 840, t.h + 840] // a hover's effect lands near it; farther off is something else moving
+      for (const k of [0.4, 0.8, 1]) await mouse('mouseMoved', 2 + (x - 2) * k, 2 + (y - 2) * k)
+      const hover = [{ at: 0, data: still[2] }, ...(await take(1700))]
+      await strip('hover', t.label, t.transition || 'no CSS transition on the element itself', hover, { base: 0, mask: still, near })
+      const section = t.href.split('/')[1] ?? ''
+      const open = t.same && opened.size < 3 && !opened.has(section)
+      if (!(t.press && presses < 8) && !open) continue
+      if (open) opened.add(section)
+      else presses++
+      await click(x, y)
+      const after = [{ at: 0, data: hover.at(-1).data }, ...(await take(open ? 2400 : 1900))]
+      await strip(open ? 'open' : 'press', t.label, open ? 'page change to ' + t.href : 'first click', after, { base: 0, mask: still })
+      if (!open) {
+        await click(x, y)
+        await strip('press', t.label + ' again', 'second click', [{ at: 0, data: after.at(-1).data }, ...(await take(1900))], { base: 0, mask: still })
+      }
+      // a click may have changed theme, layout or page: start clean, and find the rest again
+      await fresh()
+      await jump(0)
+      const again = new Map((await evaluate(send, TARGETS)).map((a) => [a.key, a]))
+      targets = targets.map((a, k) => (k > i && again.has(a.key) ? again.get(a.key) : a))
+    }
+
+    // 5. Timings that are in script
+    const s = await evaluate(send, SCRIPTED)
+    const list = (title, items) => (items.length ? `\n${title}\n` + items.map((v) => '- ' + v).join('\n') : '')
+    const md =
+      `# Motion · ${url}\n\nEach strip shows only the region that changed, the frames that differ, and when each was taken. A strip's times are capture times: read exact durations and curves from the CSS beside it or the script below.\n\n` +
+      (made.length ? made.join('\n') : 'Nothing moved.') +
+      (quiet.length ? `\n\nNo visible change: ${quiet.join(', ')}` : '') +
+      list('\nScripted animations (.animate):', s.animate) + list('\nView transitions in script:', s.viewTransition) + list('\nView transitions in CSS:', s.viewTransitionCss) +
+      list('\nSprings:', s.springs) + list('\nTimed in script:', s.timed) + list('\nCurves named in script:', s.curves) +
+      `\n\nNot recorded: drags, keys, states more than one click deep, and other pages. Run this on one page of each kind the site links to, and drive by hand what it could not reach.\n`
+    writeFileSync(join(out, 'motion.md'), md)
+    console.log(md)
+  })
+}
+
 async function image(file, out) {
   mkdirSync(out, { recursive: true })
   const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.avif': 'image/avif' }[extname(file).toLowerCase()]
@@ -609,6 +832,7 @@ const flag = (n, d) => {
 }
 try {
   if (cmd === 'site' && a && b) await site(a, resolve(b))
+  else if (cmd === 'motion' && a && b) await motion(a, resolve(b))
   else if (cmd === 'image' && a && b) await image(resolve(a), resolve(b))
   else if (cmd === 'grid' && a && b) await gridImage(resolve(a), resolve(b))
   else if (cmd === 'crop' && a && b && rest[0] && !rest[0].startsWith('--')) await crop(resolve(a), b, resolve(rest[0]), flag('zoom', 4))
@@ -616,7 +840,7 @@ try {
   else if (cmd === 'check' && a) await check(a, resolve(b ?? join(tmpdir(), 'taste-check')))
   else if (cmd === 'shot' && a && b) await shot(a, resolve(b), flag('w', 1440), flag('h', 900), rest.includes('--full'))
   else {
-    console.log('node measure.mjs site <url> <dir> | image <file> <dir> | grid <file> <out.png> | crop <file> x,y,w,h <out.png> [--zoom 4] | pick <file> x,y [x,y …] | check <index.html> [<dir>] | shot <url|file[?query]> <out.png> [--w 1440] [--h 900] [--full]')
+    console.log('node measure.mjs site <url> <dir> | motion <url> <dir> | image <file> <dir> | grid <file> <out.png> | crop <file> x,y,w,h <out.png> [--zoom 4] | pick <file> x,y [x,y …] | check <index.html> [<dir>] | shot <url|file[?query]> <out.png> [--w 1440] [--h 900] [--full]')
     process.exit(cmd ? 1 : 0)
   }
 } catch (e) {
